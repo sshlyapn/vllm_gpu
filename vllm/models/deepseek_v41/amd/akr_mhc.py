@@ -35,6 +35,7 @@ from vllm.model_executor.amd_kernels_routes import covered
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.models.deepseek_v4.amd.model import takes_rocm_mxfp8_input
 from vllm.models.deepseek_v41.amd.akr_routes import (
+    MAX_ROWS,
     MHC_SEAM_AUX_MAX_ROWS,
     ROUTES,
     decode_rows,
@@ -288,6 +289,53 @@ class AkrMhc:
             quant_activation(out[4], out[5], out[2].dtype) if codes else None,
         )
         return residual, out[0], out[1], carry
+
+    def warm_gate_finish(self, chain: str, seen: set[tuple[int, bool]]) -> None:
+        """Run `norm.mhc_gate_finish` once for each variant the `chain`
+        ("wo_b" or "shared_down") reaches that `seen` lacks. The finisher
+        compiles per gate-partials width, which follows the gates GEMM's row
+        bucket, and per MXFP8 output; graph capture reaches only some of them
+        (`mhc_ffn` runs where the fused EP8 launch does not share the shared
+        expert, and the FFN seam's MXFP8 copy follows the DP maximum), so the
+        rest compiled while serving."""
+        layer = self.layer
+        if chain == "wo_b":
+            gemm, fn_packed, routed = self.wo_b, self.gate_ffn, False
+            consts = (layer.hc_ffn_scale, layer.hc_ffn_base, layer.ffn_norm)
+        else:
+            gemm, fn_packed, routed = self.shared_down, self.gate_attn, True
+            consts = (layer.hc_attn_scale, layer.hc_attn_base, layer.attn_norm)
+        if gemm is None or fn_packed is None:
+            return
+        k = gemm.weight.shape[1]
+        rows = [
+            m for m in range(1, MAX_ROWS + 1) if gemm.blocker(_rows(m, k), None) is None
+        ]
+        if not rows:
+            return
+        n, dev = rows[-1], fn_packed.device
+        codes = torch.zeros(n, k, dtype=torch.float8_e4m3fn, device=dev)
+        scales = torch.full((n, k // 32), 127, dtype=torch.uint8, device=dev)
+        residual = torch.zeros(n, HC, HIDDEN, dtype=torch.bfloat16, device=dev)
+        post = torch.zeros(n, HC, 1, device=dev)
+        comb = torch.zeros(n, HC, HC, device=dev)
+        pre = torch.zeros(n, HC, device=dev)
+        routed_out = torch.zeros(n, HIDDEN, dtype=torch.bfloat16, device=dev)
+        for m in rows:
+            _, x1, gates, _ = _postmix_gates(
+                gemm,
+                quant_activation(codes[:m], scales[:m], torch.bfloat16),
+                residual[:m],
+                post[:m],
+                comb[:m],
+                pre[:m],
+                fn_packed,
+                routed=routed_out[:m] if routed else None,
+            )
+            for quant in (False, True):
+                if (gates.shape[1], quant) not in seen:
+                    seen.add((gates.shape[1], quant))
+                    _gate_finish(gates, x1, *consts, layer, quant=quant)
 
     # ---------------------------------------------------------------- the seam
 
@@ -570,6 +618,15 @@ def post_load(model, draft: bool) -> None:
     if not draft and (ROUTES.on("mhc_wo_b") or ROUTES.on("mhc_ffn")):
         for layer in ready:
             layer.akr_mhc.post_load_chains()
+        # every layer's chains run the same finisher variants
+        seen: set[tuple[int, bool]] = set()
+        for chain in ("wo_b", "shared_down"):
+            mhc = next(
+                (x.akr_mhc for x in ready if getattr(x.akr_mhc, chain) is not None),
+                None,
+            )
+            if mhc is not None:
+                mhc.warm_gate_finish(chain, seen)
     device = ready[0].hc_attn_fn.device
     warmup_mhc_post_pre_rmsnorm(HC, HIDDEN, device)
     if (
