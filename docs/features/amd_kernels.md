@@ -77,9 +77,10 @@ shared expert after the routed experts on one stream.
 
 `fused_ep8_shared` decides on the DP-group maximum like `fused_ep8`; where it
 serves, the MoE block runs no shared expert of its own and the next layer
-takes the plain `mhc_seam`. Elsewhere (more rows, bf16 MoE input, the DSpark
-draft layers) the launch runs the routed experts alone and the stock shared
-expert path runs.
+takes the plain `mhc_seam`. Elsewhere (more rows, the DSpark draft layers) the
+launch runs the routed experts alone and the stock shared expert path runs.
+The kernel takes no bf16 rows with the shared expert, so the route fails at
+load unless every target layer's MoE input is MXFP8 codes on every call.
 
 ## Configuration keys
 

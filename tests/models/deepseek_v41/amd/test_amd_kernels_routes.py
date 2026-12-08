@@ -300,6 +300,26 @@ def test_fused_shared_declines_other_shared_experts(monkeypatch):
     assert akr_experts._shared_fp8(moe, check=True) == "no shared expert"
 
 
+def test_fused_shared_declines_bf16_moe_input(monkeypatch):
+    """A pool with the shared expert takes MXFP8 rows only: the route needs the
+    MoE input as codes on every call, also where the mHC overlap seam may run."""
+    from vllm.models.deepseek_v41.amd import akr_mhc
+
+    def layer(seam, overlap=None, mhc=None):
+        return types.SimpleNamespace(
+            ffn_seam_mxfp8=seam, mhc_overlap=overlap, akr_mhc=mhc
+        )
+
+    assert "not MXFP8" in str(akr_experts._codes_in(layer(False)))
+    assert akr_experts._codes_in(layer(True)) is None
+    assert "overlap" in str(akr_experts._codes_in(layer(True, object())))
+    monkeypatch.setattr(akr_experts.ROUTES, "on", lambda route: True)
+    monkeypatch.setattr(akr_mhc, "seam_rows_ok", lambda m: m <= 64)
+    assert "overlap" in str(akr_experts._codes_in(layer(True, object(), object())))
+    monkeypatch.setattr(akr_mhc, "seam_rows_ok", lambda m: True)
+    assert akr_experts._codes_in(layer(True, object(), object())) is None
+
+
 # ---------------------------------------------------------------- GPU
 
 

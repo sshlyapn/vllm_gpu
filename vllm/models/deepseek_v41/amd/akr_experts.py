@@ -18,9 +18,11 @@ checkpoint holds it (E4M3 with 32 x 32 E8M0 block scales), runs in the same
 launch, so the call returns routed + shared and the MoE block skips its own
 shared expert. The kernel takes it on MXFP8 rows up to its bound
 (`ExpertParallel.shares`, on the DP-group maximum as above); other calls run
-the routed experts alone and the MoE block runs the stock shared expert. The
-kernel's weights hold the routed experts followed by the shared one, and the
-MegaMoE tensors become views of them, so the routed bytes stay single.
+the routed experts alone and the MoE block runs the stock shared expert. Its
+context takes no bf16 rows, so the route fails at load unless every target
+layer's MoE input is MXFP8 codes on every call. The kernel's weights hold the
+routed experts followed by the shared one, and the MegaMoE tensors become views
+of them, so the routed bytes stay single.
 """
 
 import inspect
@@ -206,7 +208,7 @@ def _context(first, shared: bool) -> Any:
             top_k=first.top_k,
             experts_per_rank=first.num_local_experts,
             max_tokens=MAX_ROWS,
-            **({"shared": True} if shared else {}),
+            **({"shared_expert": True} if shared else {}),
         )
     return _contexts[key]
 
@@ -233,7 +235,7 @@ def _weights(experts, shared=None) -> Any:
         hidden=experts.hidden_size,
         inter=experts.intermediate_size,
         shuffled=True,
-        **({} if shared is None else {"shared": shared}),
+        **({} if shared is None else {"shared_expert": shared}),
     )
 
 
@@ -243,7 +245,7 @@ def _shared_entries() -> str | None:
     from amd_kernels.moe import fused_ep_expert_weights, prepare_expert_parallel
 
     for entry in (prepare_expert_parallel, fused_ep_expert_weights):
-        if "shared" not in inspect.signature(entry).parameters:
+        if "shared_expert" not in inspect.signature(entry).parameters:
             return f"amd_kernels {entry.__name__} takes no shared expert"
     return None
 
@@ -262,19 +264,49 @@ def _shared_owners(model, layers) -> dict[int, Any] | str:
         for m in model.modules()
         if isinstance(m, DeepseekV4MoE) and getattr(m, "experts", None) is not None
     }
+    seams = {
+        id(layer.ffn.experts): layer
+        for layer in model.modules()
+        if hasattr(layer, "ffn_seam_mxfp8") and hasattr(layer.ffn, "experts")
+    }
     for experts in layers:
         moe = owners.get(id(experts))
         why = "no MoE block" if moe is None else _shared_fp8(moe, check=True)
+        if why is None:
+            why = _codes_in(seams.get(id(experts)))
         if isinstance(why, str):
             return f"{experts.prefix}: {why}"
     return owners
 
 
+def _codes_in(layer) -> str | None:
+    """None when the MoE block of decoder `layer` takes MXFP8 codes on every
+    call, else why not (a pool with the shared expert takes no bf16 rows): the
+    stock FFN seam, where the amd_kernels seam falls back, writes them, but the
+    mHC overlap seam does not, so where it may run the amd_kernels seam must
+    cover its row counts."""
+    from vllm.models.deepseek_v41.amd import akr_mhc
+    from vllm.models.deepseek_v41.amd.mhc import MHC_OVERLAP_MAX_TOKENS
+
+    if layer is None:
+        return "no decoder layer"
+    if not layer.ffn_seam_mxfp8:
+        return "the MoE input is not MXFP8 codes (no MXFP8 FFN seam)"
+    if layer.mhc_overlap is not None and not (
+        layer.akr_mhc is not None
+        and ROUTES.on("mhc_seam")
+        and all(akr_mhc.seam_rows_ok(m) for m in range(1, MHC_OVERLAP_MAX_TOKENS + 1))
+    ):
+        return "the MoE input is not MXFP8 codes where the mHC overlap seam runs"
+    return None
+
+
 def _shared_fp8(moe, check: bool = False) -> tuple[torch.Tensor, ...] | str | None:
-    """The block's FP8 shared expert as `fused_ep_expert_weights(shared=...)`
-    takes it: row-major E4M3 `w13` [2I, H] (gate rows, then up rows), its E8M0
-    scales, E4M3 `w2` [H, I], its E8M0 scales (per 32 x 32 block or per row
-    and 32 K); or why it does not fit. With `check`, None where it fits."""
+    """The block's FP8 shared expert as
+    `fused_ep_expert_weights(shared_expert=...)` takes it: row-major E4M3
+    `w13` [2I, H] (gate rows, then up rows), its E8M0 scales, E4M3 `w2` [H, I],
+    its E8M0 scales (per 32 x 32 block or per row and 32 K); or why it does not
+    fit. With `check`, None where it fits."""
     from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 
     mlp = moe.shared_experts
