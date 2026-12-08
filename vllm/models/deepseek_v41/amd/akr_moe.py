@@ -198,9 +198,14 @@ def forward_parts(
 ) -> tuple[torch.Tensor, QuantizedActivation] | None:
     """The routed output and the shared expert's MXFP8 activation, for a caller
     that runs the shared down projection in its own epilogue. None, having done
-    nothing, where the shared-expert route does not serve."""
+    nothing, where the shared-expert route does not serve or the fused EP8
+    launch runs the shared expert (`fused_ep8_shared`)."""
+    from vllm.models.deepseek_v41.amd import akr_experts
+
     shared = moe.shared_experts
     if not moe.use_mega_moe or shared is None or shared.akr is None:
+        return None
+    if akr_experts.shares(moe.experts, x.shape[0], x_quant):
         return None
     act = shared.akr.activation(shared, x, x_quant)
     if act is None:

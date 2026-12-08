@@ -38,6 +38,7 @@ ROUTES = AmdKernelsRoutes(
         "draft_router",
         "shared_expert",
         "fused_ep8",
+        "fused_ep8_shared",
         "mhc_seam",
         "mhc_tail",
         "mhc_wo_b",
@@ -56,6 +57,8 @@ ROUTES = AmdKernelsRoutes(
         "wq_b": ("norm_dual",),
         # wo_b runs on wo_a's bf16 output
         "wo_b": ("wo_a",),
+        # the shared expert joins the fused EP8 launch
+        "fused_ep8_shared": ("fused_ep8",),
     },
     serving_transient_gib=20.0,
 )

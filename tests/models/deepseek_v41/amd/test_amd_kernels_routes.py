@@ -151,6 +151,155 @@ def test_indexer_route_skip_decode_ends_with_its_call(monkeypatch):
     assert seen == [True] and not op.skip_decode
 
 
+def test_fused_ep8_shared_prerequisite(routes):
+    assert "fused_ep8_shared" in ROUTES.names
+    assert "fused_ep8_shared" not in ROUTES.resolve(True, ("fused_ep8",), True)
+    on = ROUTES.resolve(True, ("fused_ep8_shared",), True)
+    assert "fused_ep8" in on and "fused_ep8_shared" not in on
+    assert ROUTES.on("fused_ep8_shared")
+    routes(disabled=("fused_ep8_shared",))
+    assert ROUTES.on("fused_ep8") and not ROUTES.on("fused_ep8_shared")
+    routes()
+    ROUTES.fail("fused_ep8", "test")
+    assert not ROUTES.on("fused_ep8_shared")
+
+
+class _Ep:
+    """A fused EP context that shares up to `bound` rows of the DP maximum."""
+
+    def __init__(self, bound):
+        self.bound = bound
+        self.calls = []
+
+    def shares(self, w, m, rows_hint=None):
+        return w is not None and max(m, rows_hint or 0) <= self.bound
+
+    def __call__(self, x, x_scale, w, topk_weights, topk_ids, rows_hint=None):
+        self.calls.append(w)
+        return x
+
+
+def _fused_experts(bound=448, shared="shared"):
+    ep = _Ep(bound)
+    return types.SimpleNamespace(akr=akr_experts.FusedEp8(ep, "routed", shared)), ep
+
+
+def test_fused_ep8_shared_gate_follows_the_dp_max(monkeypatch):
+    """The shared expert joins the launch on MXFP8 rows up to the kernel's
+    bound on the DP maximum; every other served call runs the routed experts
+    alone (the MoE block then runs the stock shared expert)."""
+    dp_max = {"rows": 0}
+    monkeypatch.setattr(akr_experts, "dp_max_tokens", lambda m: max(m, dp_max["rows"]))
+    experts, ep = _fused_experts()
+    qx = types.SimpleNamespace(data=torch.zeros(3, 8), scale=torch.zeros(3, 1))
+    x = torch.zeros(3, 8)
+    assert akr_experts.shares(experts, 3, qx)
+    assert not akr_experts.shares(experts, 3, None)
+    akr_experts.forward(experts, x, None, None, qx)
+    akr_experts.forward(experts, x, None, None, None)
+    dp_max["rows"] = 449
+    assert not akr_experts.shares(experts, 3, qx)
+    akr_experts.forward(experts, x, None, None, qx)
+    assert ep.calls == ["shared", "routed", "routed"]
+    dp_max["rows"] = akr_routes.MAX_ROWS + 1
+    assert not akr_experts.shares(experts, 3, qx)
+    assert akr_experts.forward(experts, x, None, None, qx) is None
+    dp_max["rows"] = 0
+    assert not akr_experts.shares(_fused_experts(shared=None)[0], 3, qx)
+    assert not akr_experts.shares(types.SimpleNamespace(akr=None), 3, qx)
+
+
+def test_fused_shared_skips_the_shared_expert_chain(monkeypatch):
+    """Where the launch shares, the MoE block runs no shared expert: the
+    `mhc_ffn` epilogue declines and the block returns the launch's output."""
+    from vllm.models.deepseek_v41.amd.model import DeepseekV4MoE
+
+    share = {"on": True}
+    monkeypatch.setattr(akr_experts, "shares", lambda e, m, q: share["on"])
+
+    def no_shared(*args):
+        raise AssertionError("the shared expert ran")
+
+    shared = types.SimpleNamespace(akr=types.SimpleNamespace(activation=no_shared))
+    moe = types.SimpleNamespace(use_mega_moe=True, shared_experts=shared, experts=None)
+    x = torch.zeros(4, 8)
+    assert akr_moe.forward_parts(moe, x, None, object()) is None
+
+    block = DeepseekV4MoE.__new__(DeepseekV4MoE)
+    torch.nn.Module.__init__(block)
+    block.experts = None
+    block.shared_experts = no_shared
+    block._forward_mega_moe_routed = lambda h, ids, q: "routed + shared"
+    assert block._forward_mega_moe(x, None, object()) == "routed + shared"
+    share["on"] = False
+    block.shared_experts = None
+    block._forward_mega_moe_routed = lambda h, ids, q: "routed"
+    assert block._forward_mega_moe(x, None, object()) == "routed"
+
+
+def _shuffle16(w: torch.Tensor) -> torch.Tensor:
+    """AITER's (16, 16) shuffle of a 1-byte [N, K] weight."""
+    n, k = w.shape
+    return w.view(n // 16, 16, k // 32, 2, 16).permute(0, 2, 3, 1, 4).contiguous()
+
+
+def _shared_moe(monkeypatch, *, in_place: bool, limit=10.0, inter=64, hidden=128):
+    from vllm.model_executor.layers.activation import SiluAndMulWithClamp
+
+    gen = torch.Generator().manual_seed(0)
+    stock = {}
+    for name, (n, k) in (
+        ("gate_up_proj", (2 * inter, hidden)),
+        ("down_proj", (hidden, inter)),
+    ):
+        w = torch.randint(0, 120, (n, k), dtype=torch.uint8, generator=gen)
+        scale = torch.randint(118, 124, (n // 32, k // 32), dtype=torch.uint8)
+        shuffled = _shuffle16(w).view(n, k)
+        fp8 = torch.float8_e4m3fn
+        stock[name] = (
+            (shuffled.view(fp8), scale, shuffled.view(fp8))
+            if in_place
+            else (w.view(fp8), scale, shuffled.view(fp8))
+        )
+        stock[name + ".row_major"] = w
+    act = SiluAndMulWithClamp.__new__(SiluAndMulWithClamp)
+    act.swiglu_limit = limit
+    mlp = types.SimpleNamespace(
+        act_fn=act,
+        _gateup_scale=None,
+        gate_up_proj="gate_up_proj",
+        down_proj="down_proj",
+    )
+    monkeypatch.setattr(akr_experts, "stock_mxfp8", lambda linear: stock[linear])
+    experts = types.SimpleNamespace(hidden_size=hidden, intermediate_size=inter)
+    return types.SimpleNamespace(shared_experts=mlp, experts=experts), stock
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_fused_shared_takes_the_fp8_shared_expert_row_major(monkeypatch, in_place):
+    """The kernel takes the checkpoint's FP8 bytes row-major: a weight AITER
+    shuffled in place is unshuffled, a kept row-major weight is used as is."""
+    moe, stock = _shared_moe(monkeypatch, in_place=in_place)
+    assert akr_experts._shared_fp8(moe, check=True) is None
+    out = akr_experts._shared_fp8(moe)
+    assert isinstance(out, tuple)
+    w13, s13, w2, s2 = out
+    assert torch.equal(w13.view(torch.uint8), stock["gate_up_proj.row_major"])
+    assert torch.equal(w2.view(torch.uint8), stock["down_proj.row_major"])
+    assert s13.shape == (128 // 32, 128 // 32) and s2.shape == (128 // 32, 64 // 32)
+
+
+def test_fused_shared_declines_other_shared_experts(monkeypatch):
+    moe, _ = _shared_moe(monkeypatch, in_place=True, limit=7.0)
+    assert "clamped" in str(akr_experts._shared_fp8(moe, check=True))
+    moe, _ = _shared_moe(monkeypatch, in_place=True)
+    moe.experts.intermediate_size = 32
+    assert "want" in str(akr_experts._shared_fp8(moe, check=True))
+    moe, _ = _shared_moe(monkeypatch, in_place=True)
+    moe.shared_experts = None
+    assert akr_experts._shared_fp8(moe, check=True) == "no shared expert"
+
+
 # ---------------------------------------------------------------- GPU
 
 
