@@ -179,7 +179,7 @@ class _Ep:
         return x
 
 
-def _fused_experts(bound=448, shared="shared"):
+def _fused_experts(bound=512, shared="shared"):
     ep = _Ep(bound)
     return types.SimpleNamespace(akr=akr_experts.FusedEp8(ep, "routed", shared)), ep
 
@@ -197,7 +197,7 @@ def test_fused_ep8_shared_gate_follows_the_dp_max(monkeypatch):
     assert not akr_experts.shares(experts, 3, None)
     akr_experts.forward(experts, x, None, None, qx)
     akr_experts.forward(experts, x, None, None, None)
-    dp_max["rows"] = 449
+    dp_max["rows"] = 513
     assert not akr_experts.shares(experts, 3, qx)
     akr_experts.forward(experts, x, None, None, qx)
     assert ep.calls == ["shared", "routed", "routed"]
@@ -318,6 +318,37 @@ def test_fused_shared_declines_bf16_moe_input(monkeypatch):
     assert "overlap" in str(akr_experts._codes_in(layer(True, object(), object())))
     monkeypatch.setattr(akr_mhc, "seam_rows_ok", lambda m: True)
     assert akr_experts._codes_in(layer(True, object(), object())) is None
+
+
+def test_fused_shared_rebinds_the_mega_moe_runtimes(monkeypatch):
+    """After the swap, the MegaMoE parameters and the runtimes bound to them
+    hold views of the new weights, not the replaced tensors."""
+    old = [torch.zeros(8, dtype=torch.uint8) for _ in range(4)]
+    new = [torch.ones(8, dtype=torch.uint8) for _ in range(4)]
+    names = ("w13", "w13_scale", "w2", "w2_scale")
+    routed = types.SimpleNamespace(**dict(zip(names, new)))
+    monkeypatch.setattr(akr_experts, "_shared_fp8", lambda moe: ("shared",))
+    monkeypatch.setattr(
+        akr_experts,
+        "_weights",
+        lambda experts, shared: types.SimpleNamespace(routed=lambda: routed),
+    )
+    runtime = types.SimpleNamespace(
+        _s1_w1=old[0], _s1_w1_scale=old[1], w2=old[2], w2_scale=old[3]
+    )
+    params = [torch.nn.Parameter(t, requires_grad=False) for t in old]
+    experts = types.SimpleNamespace(
+        w13_weight=params[0],
+        w13_weight_scale=params[1],
+        w2_weight=params[2],
+        w2_weight_scale=params[3],
+        _runtimes=[(1024, runtime)],
+    )
+    akr_experts._with_shared(experts, None)
+    bound = (runtime._s1_w1, runtime._s1_w1_scale, runtime.w2, runtime.w2_scale)
+    for param, rt, t in zip(params, bound, new):
+        assert param.data.data_ptr() == t.data_ptr()
+        assert rt.data_ptr() == t.data_ptr()
 
 
 # ---------------------------------------------------------------- GPU
