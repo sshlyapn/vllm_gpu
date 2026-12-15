@@ -152,6 +152,9 @@ def post_load(model, draft: bool) -> None:
         if owners is not None and ok:
             try:
                 shared = _with_shared(experts, owners[id(experts)])
+                # the new tensors are larger than the freed ones, which the
+                # load's allocator split limit does not reuse: return them now
+                torch.accelerator.empty_cache()
             except Exception as e:
                 logger.warning(
                     "amd_kernels %s: %s: %s: %s",
@@ -163,13 +166,11 @@ def post_load(model, draft: bool) -> None:
                 ok = False
         weights = _weights(experts) if shared is None else shared.routed()
         experts.akr = FusedEp8(ctx, weights, shared)
-    if owners is not None:
-        torch.accelerator.empty_cache()
-        # whether a call shares must be decided alike on every rank
-        if not _on_every_rank(ok):
-            ROUTES.fail(SHARED, "the shared expert did not attach on every rank")
-            for experts in layers:
-                experts.akr.shared = None
+    # whether a call shares must be decided alike on every rank
+    if owners is not None and not _on_every_rank(ok):
+        ROUTES.fail(SHARED, "the shared expert did not attach on every rank")
+        for experts in layers:
+            experts.akr.shared = None
     ctx.warm_up(first.akr.weights)
     if first.akr.shared is not None:
         # MXFP8 rows only: the routed warm-up above covers the bf16 rows
@@ -362,6 +363,14 @@ def _with_shared(experts, moe) -> Any:
         if view.numel() != old.numel() * old.element_size():
             raise ValueError(f"routed {tuple(view.shape)} vs MegaMoE {old.shape}")
         param.data = view.view(old.dtype).view(old.shape)
+    # the MegaMoE runtimes, shared by the layers, keep the tensors they were
+    # last bound to (MegaMoE rebinds them on each call): bind the views, so the
+    # replaced tensors are freed
+    for _, runtime in experts._runtimes:
+        runtime._s1_w1 = experts.w13_weight
+        runtime._s1_w1_scale = experts.w13_weight_scale
+        runtime.w2 = experts.w2_weight
+        runtime.w2_scale = experts.w2_weight_scale
     return w
 
 
